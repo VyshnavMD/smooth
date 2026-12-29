@@ -2011,18 +2011,24 @@ impl App {
         }
     }
     fn filter_switcher(&mut self) {
-        use smooth_core::search::{other_layout, score, score_exact};
-        let q = self.st.draft(Field::Filter).trim().to_string();
-        let other = other_layout(&q);
+        use smooth_core::search::{other_layout, Matcher};
+        let mut matches = std::mem::take(&mut self.st.switch);
         let st = &self.st;
+        let q = st.draft(Field::Filter).trim();
+        let other = other_layout(q);
+        let mut primary = Matcher::new(q);
+        let mut alt = other.as_deref().map(Matcher::new);
         let fits = |h: &isize| {
             let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { return false };
+            if q.is_empty() {
+                return true;
+            }
             let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
-            let mistaken = |o: &str| score_exact(o, &app).or(score_exact(o, &w.title)).is_some();
-            q.is_empty() || score(&q, &app).or(score_exact(&q, &w.title)).is_some() || other.as_deref().is_some_and(mistaken)
+            primary.score(&app).or_else(|| primary.score_exact(&w.title)).is_some() || alt.as_mut().is_some_and(|m| m.score_exact(&app).or_else(|| m.score_exact(&w.title)).is_some())
         };
-        let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
-        self.st.switch = v;
+        matches.clear();
+        matches.extend(self.switch_all.iter().copied().filter(fits));
+        self.st.switch = matches;
         self.st.selected = 0;
         self.dirty |= topic::VIEW | topic::EDIT;
         if self.waiting(Tick::Switcher) {

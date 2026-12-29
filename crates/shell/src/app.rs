@@ -1759,12 +1759,9 @@ impl App {
             Msg::NotOpened(name) => self.say(tr("That did not work"), &name),
             Msg::Dropped(all, after) => self.pin_dropped(&all, after.as_deref()),
             Msg::Icon(k, p) => {
-                // Whatever is still in use will be asked for again.
-                if st.icons.borrow().len() > 500 {
-                    st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                if st.finish_icon(k, p) {
+                    self.dirty |= topic::ICONS;
                 }
-                st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
-                self.dirty |= topic::ICONS;
             }
             Msg::StartPins(v) => {
                 let v = v.unwrap_or_default();
@@ -1857,6 +1854,7 @@ impl App {
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
+                    crate::search::fill_actions(st, crate::views::start::ROWS);
                     self.dirty |= topic::SEARCH;
                 }
             }
@@ -2303,7 +2301,7 @@ impl App {
             tray::stop();
             self.tray_hover.end();
             taskbar::give_back(Duration::ZERO);
-            self.st.tray.clear();
+            self.st.set_tray(vec![]);
             self.st.badges.clear();
             self.st.progress.clear();
         }
@@ -3269,17 +3267,9 @@ impl App {
         }
     }
 
-    /// Programs draw them for the taskbar of Windows, sometimes only in black or only in white.
+    /// Theme changed: drop adapted tray bitmaps so they are rebuilt lazily on next paint.
     fn tray_pictures(&self) {
-        let mut icons = self.st.icons.borrow_mut();
-        icons.retain(|k, _| !k.starts_with("tray:"));
-        for (i, t) in self.st.tray.iter().enumerate() {
-            let b = t.image.as_ref().map(|p| {
-                let lit = if self.st.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
-                Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra))
-            });
-            icons.insert(format!("tray:{i}"), b);
-        }
+        self.st.icons.borrow_mut().retain(|k, _| !k.starts_with("tray:"));
     }
     fn tray(&mut self, e: tray::Event) {
         match e {
@@ -3291,9 +3281,8 @@ impl App {
                 let blank = |i: &tray::Icon| i.image.as_ref().is_some_and(|p| p.bgra.iter().all(|b| *b == 0));
                 let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !blank(o));
                 let gone: Vec<_> = v.iter().filter(|i| i.available() && blank(i) && seen(i)).cloned().collect();
-                self.st.tray = v;
+                self.st.set_tray(v);
                 gone.into_iter().for_each(|i| self.blank(i));
-                self.tray_pictures();
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Badges(all) => {

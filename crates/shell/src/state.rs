@@ -21,6 +21,7 @@ use smooth_core::tasks::{Aside, Task};
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -1089,17 +1090,47 @@ impl State {
         let kept = |id: &u64| self.stash.get(*id).is_some_and(|i| i.pinned);
         self.clips.iter().position(|id| !kept(id)).filter(|_| self.draft(Field::Clips).trim().is_empty()).unwrap_or(0)
     }
+    /// A worker can finish after the panel closed and its request was trimmed.
+    /// Leave discarded pictures out of memory until a view asks for them again.
+    pub fn finish_icon(&mut self, key: String, pixels: Option<Pixels>) -> bool {
+        let icons = self.icons.get_mut();
+        if !icons.contains_key(&key) {
+            return false;
+        }
+        if icons.len() > 500 {
+            icons.retain(|k, _| k.starts_with("tray:"));
+        }
+        icons.insert(key, pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
+        true
+    }
+    /// Tray updates also carry unchanged icons. Keep their adapted bitmaps across
+    /// tooltip and callback changes, and discard any slots that moved or disappeared.
+    pub fn set_tray(&mut self, next: Vec<os::tray::Icon>) {
+        let icons = self.icons.get_mut();
+        for (i, old) in self.tray.iter().enumerate() {
+            let same = next.get(i).filter(|t| t.available()).and_then(|t| t.image.as_ref()).zip(old.image.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            if !same && old.available() {
+                icons.remove(&format!("tray:{i}"));
+            }
+        }
+        self.tray = next;
+    }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
         let key = self.profile(key).map_or(key, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
-        let icons = self.icons.borrow();
-        match icons.get(key) {
-            Some(i) => i.clone(),
-            None => {
-                self.wanted.borrow_mut().insert(key.to_string());
-                None
-            }
+        if let Some(i) = self.icons.borrow().get(key) {
+            return i.clone();
         }
+        // Tray pixels are already in memory; only adapt and upload a bitmap when displayed.
+        if let Some(slot) = key.strip_prefix("tray:") {
+            let p = self.tray.get(slot.parse::<usize>().ok()?).filter(|t| t.available())?.image.as_ref()?;
+            let lit = if self.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
+            let b = Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra));
+            self.icons.borrow_mut().insert(key.into(), Some(b.clone()));
+            return Some(b);
+        }
+        self.wanted.borrow_mut().insert(key.to_string());
+        None
     }
     /// The picture for an app: the one chosen for it, or its own as long as that one is not there.
     pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {
@@ -1209,10 +1240,10 @@ impl State {
         self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
     }
     /// The app buttons of one screen.
-    pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
+    pub fn tasks_on(&self, monitor: isize) -> Cow<'_, [Task]> {
         let all = self.apps_on(monitor);
         if self.cfg.bar.several == Several::Apart {
-            smooth_core::tasks::apart(all, &self.opened)
+            Cow::Owned(smooth_core::tasks::apart(all.into_owned(), &self.opened))
         } else {
             all
         }
@@ -1260,11 +1291,11 @@ impl State {
         all
     }
     /// The apps of one screen.
-    pub fn apps_on(&self, monitor: isize) -> Vec<Task> {
+    pub fn apps_on(&self, monitor: isize) -> Cow<'_, [Task]> {
         if !self.own_only(monitor) {
-            return self.tasks.clone();
+            return Cow::Borrowed(&self.tasks);
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && self.belongs(w, monitor)))
+        Cow::Owned(smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && self.belongs(w, monitor))))
     }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     /// Whether somebody who points at this app gets to see its windows.
@@ -1566,6 +1597,40 @@ pub mod tests {
         assert_eq!(["Mail", "Mail.Work", "Some.Program", "Chat"].map(|a| st.mutes(&note(1, a, "", 0))), [true, true, true, false]);
     }
     #[test]
+    fn late_previews_stay_evicted_and_can_be_requested_again() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let key = "big:shot.png";
+        let pixels = || Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] });
+        assert!(!st.finish_icon(key.into(), pixels()));
+        assert!(st.icon(key).is_none());
+        assert!(st.wanted.borrow_mut().remove(key));
+        st.icons.borrow_mut().insert(key.into(), None);
+        assert!(st.finish_icon(key.into(), pixels()));
+        assert!(st.icon(key).is_some());
+    }
+    #[test]
+    fn tray_bitmaps_are_lazy_and_follow_their_pixels() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let mut a = os::tray::Icon::default();
+        a.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![1; 4] }));
+        let mut b = a.clone();
+        b.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![2; 4] }));
+        st.set_tray(vec![a.clone(), b.clone()]);
+        assert!(st.icons.borrow().is_empty());
+        let first = st.icon("tray:0").unwrap();
+        a.tip = "updated".into();
+        st.set_tray(vec![a, b.clone()]);
+        assert!(Rc::ptr_eq(&first, &st.icon("tray:0").unwrap()));
+        assert!(st.icon("tray:1").is_some());
+        st.set_tray(vec![b.clone()]);
+        assert_eq!(st.icon("tray:0").unwrap().bgra, [2; 4]);
+        assert!(st.icon("tray:1").is_none());
+        b.hidden = true;
+        st.set_tray(vec![b]);
+        assert!(st.icon("tray:0").is_none());
+        assert!(st.icons.borrow().is_empty() && st.wanted.borrow().is_empty());
+    }
+    #[test]
     fn a_second_screen_shows_what_is_on_it() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         (st.main, st.bars) = (1, vec![1, 2]);
@@ -1577,6 +1642,7 @@ pub mod tests {
         st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert!(matches!(st.tasks_on(1), Cow::Borrowed(_)));
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));

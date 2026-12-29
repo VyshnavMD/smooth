@@ -436,7 +436,11 @@ fn results(ui: &mut Ui, mut a: Rect) {
         ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
     }
     a.cut_bottom(12.0);
-    let mut side = a.cut_right(a.w * 0.4);
+    // Allow longer translations without moving the divider when selection changes.
+    // The card has 28 units of padding and 38 for the glyph and its gaps.
+    let actions = st.results.iter().take(ROWS).flat_map(|h| &h.more);
+    let width = actions.map(|(_, label, _)| ui.p.measure(label, 13.0, 400).ceil() + 68.0).fold(a.w * 0.4, f32::max);
+    let mut side = a.cut_right(width.min(a.w * 0.5));
     a.cut_right(14.0);
     if st.results.is_empty() {
         ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));

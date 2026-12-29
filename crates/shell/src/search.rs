@@ -70,12 +70,10 @@ fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, scor
     Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
 }
 
-fn app_hit(st: &State, app: &App, score: i32) -> Hit {
+fn app_hit(app: &App, score: i32) -> Hit {
     let id = app.id.as_str();
     let game = id.starts_with("steam:");
-    let mut h = hit(&app.name, "", IconRef::App(id.into()), if game { tr("Game") } else { tr("App") }, Act::Launch(id.into()), score);
-    h.more = app_actions(st, id, Some(app)).concat();
-    h
+    hit(&app.name, "", IconRef::App(id.into()), if game { tr("Game") } else { tr("App") }, Act::Launch(id.into()), score)
 }
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
@@ -120,11 +118,47 @@ fn app_actions(st: &State, id: &str, app: Option<&App>) -> [Vec<(char, &'static 
     };
     [run, v, gone]
 }
+/// Build action menus only for rows that can appear in the first `rows` slots,
+/// still counting enough non-file rows in case file hits disappear.
+pub fn fill_actions(st: &mut State, rows: usize) {
+    let mut non_files = 0usize;
+    let mut pending = vec![];
+    for (i, h) in st.results.iter().enumerate() {
+        let keep = non_files < rows;
+        if !matches!(h.icon, IconRef::File(_)) {
+            non_files += 1;
+        }
+        if !keep {
+            break;
+        }
+        if let Act::Launch(id) = &h.act {
+            if h.more.is_empty() {
+                pending.push((i, with_app(st, id).concat()));
+            }
+        }
+    }
+    for (i, more) in pending {
+        st.results[i].more = more;
+    }
+}
 /// After something was pinned or unpinned, with the results still on the screen.
 pub fn pins_changed(st: &mut State) {
-    let more: Vec<_> = st.results.iter().map(|h| if let Act::Launch(id) = &h.act { Some(with_app(st, id).concat()) } else { None }).collect();
-    for (h, more) in st.results.iter_mut().zip(more) {
-        h.more = more.unwrap_or(std::mem::take(&mut h.more));
+    let mut non_files = 0usize;
+    let mut pending = vec![];
+    for (i, h) in st.results.iter().enumerate() {
+        let keep = non_files < crate::views::start::ROWS;
+        if !matches!(h.icon, IconRef::File(_)) {
+            non_files += 1;
+        }
+        if !keep {
+            break;
+        }
+        if let Act::Launch(id) = &h.act {
+            pending.push((i, with_app(st, id).concat()));
+        }
+    }
+    for (i, more) in pending {
+        st.results[i].more = more;
     }
 }
 pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
@@ -179,7 +213,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if let Some(s) = score_both(&mut matcher, &mut other_matcher, &a.name, false).max(search::program_score(q, &a.target)) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
-            v.push(app_hit(st, a, s + known + habit(&a.id)));
+            v.push(app_hit(a, s + known + habit(&a.id)));
         }
     }
     let commands: [(&'static str, char, Act); 18] = [
@@ -266,6 +300,18 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let (name, url) = st.cfg.search.web(q);
     v.push(hit(q, &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 40));
     sort(&mut v);
+    let mut non_files = 0usize;
+    for h in &mut v {
+        if non_files >= crate::views::start::ROWS {
+            break;
+        }
+        if !matches!(h.icon, IconRef::File(_)) {
+            non_files += 1;
+        }
+        if let Act::Launch(id) = &h.act {
+            h.more = with_app(st, id).concat();
+        }
+    }
     v
 }
 /// The name a result is remembered by when it is chosen: apps, tools and pages of the settings. What is typed to find
@@ -348,7 +394,8 @@ mod tests {
     fn a_hit_uses_the_matched_app_for_its_name_and_actions() {
         let st = state();
         let app = App { id: "notes".into(), name: "Notes".into(), target: r"C:\Notes\notes.exe".into(), remove: Remove::Entry(Default::default()), ..Default::default() };
-        let h = app_hit(&st, &app, 100);
+        let mut h = app_hit(&app, 100);
+        h.more = app_actions(&st, &app.id, Some(&app)).concat();
         assert_eq!(h.title, app.name);
         assert!(h.more.iter().any(|m| matches!(&m.2, Act::Reveal(path) if path == &app.target)));
         assert!(h.more.iter().any(|m| matches!(&m.2, Act::Open(What::Menu(Menu::Uninstall(id))) if id == &app.id)));
