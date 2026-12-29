@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Home,
+    /// Pill panel: media, timer, stash/to-do/notifications without the calendar.
+    Pill,
     /// The music card of Home on its own.
     Player,
     /// The whole month, which the clock can open.

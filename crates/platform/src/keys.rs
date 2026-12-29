@@ -103,6 +103,8 @@ struct Machine {
     alt_left: bool,
     /// Windows does not know that Win is down, see `On::deaf`.
     hidden: bool,
+    /// Ctrl+Alt+Tab keeps the switcher open after Alt is released.
+    sticky: bool,
     down: [bool; 256],
     /// Keys whose press never got to Windows.
     eaten: [bool; 256],
@@ -125,6 +127,7 @@ impl Default for Machine {
             alt_kept: false,
             alt_left: false,
             hidden: false,
+            sticky: false,
             down: [false; 256],
             eaten: [false; 256],
         }
@@ -236,6 +239,9 @@ impl Machine {
     fn decide(&mut self, vk: u16, down: bool, was: bool, injected: bool, on: &On, now: u32) -> Verdict {
         let v = VIRTUAL_KEY(vk);
         let mut out = Verdict::default();
+        if !on.switching {
+            self.sticky = false;
+        }
         match v {
             VK_LWIN | VK_RWIN => {
                 if down {
@@ -266,7 +272,7 @@ impl Machine {
             }
             VK_LMENU | VK_RMENU | VK_MENU => {
                 if !down {
-                    if on.switching {
+                    if on.switching && !self.sticky {
                         out.key = Some(Key::SwitchDone);
                     }
                     out.mask = std::mem::take(&mut self.alt_kept);
@@ -305,16 +311,22 @@ impl Machine {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
         }
-        if v == VK_TAB && self.alt && !self.win && on.alt_tab {
+        let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        if v == VK_TAB && (self.alt || (on.switching && self.sticky)) && !self.win && on.alt_tab {
             self.alt_left |= on.locked;
             if self.alt_left {
                 return out;
             }
-            self.alt_kept = true;
+            if self.alt {
+                self.alt_kept = true;
+                if ctrl && down {
+                    self.sticky = true;
+                }
+            }
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
         }
         // Not with AltGr, which is Ctrl and Alt together: it types.
-        if on.above_tab && self.alt && !self.win && !self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RCONTROL.0 as usize] {
+        if on.above_tab && self.alt && !self.win && !ctrl {
             // Windows has no such key, and our switcher would not be seen.
             if on.locked {
                 return out;
@@ -323,21 +335,26 @@ impl Machine {
             self.alt_kept |= down;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchApp(self.shift)) };
         }
-        // Ctrl+Esc is the standard Windows fallback for Start; Ctrl+Shift+Esc stays Task Manager.
-        if (on.win || on.win_only) && !on.their_start && v == VK_ESCAPE && !self.win && !self.alt && !self.shift && (self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize]) {
-            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Win) };
-        }
-        if on.switching && self.alt {
-            self.alt_kept = true;
+        if on.switching && (self.alt || self.sticky) {
+            if self.alt {
+                self.alt_kept = true;
+            }
+            if down && matches!(v, VK_RETURN | VK_ESCAPE) {
+                self.sticky = false;
+            }
             // AltGr is Ctrl and Alt together, and types.
-            let ctrl = self.down[VK_RCONTROL.0 as usize] || self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RMENU.0 as usize];
+            let altgr_ctrl = self.down[VK_RCONTROL.0 as usize] || self.down[VK_LCONTROL.0 as usize] && !self.down[VK_RMENU.0 as usize];
             // Ctrl+W closes a window here as it does a tab elsewhere.
-            let k = if v == VK_W && ctrl { VK_DELETE } else { v };
+            let k = if v == VK_W && altgr_ctrl { VK_DELETE } else { v };
             // Holding the key does not close one after the other.
             return Verdict { swallow: true, mask: false, key: (down && !(was && k == VK_DELETE)).then_some(Key::SwitchKey(k.0)) };
         }
+        // The sticky switcher gets Escape even if Ctrl has not been released yet.
+        // Elsewhere Ctrl+Esc opens Start and Ctrl+Shift+Esc stays Task Manager.
+        if (on.win || on.win_only) && !on.their_start && v == VK_ESCAPE && !self.win && !self.alt && !self.shift && ctrl {
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Win) };
+        }
         if self.win {
-            let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
             if !self.alt && ctrl && !self.shift && vk == 0x56 && on.win {
                 self.kept = true;
                 return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::Sound) };
@@ -537,14 +554,20 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         STATE.with_borrow(|(_, post)| post.iter().for_each(|p| p(Key::Lock(v == VK_NUMLOCK, !was))));
                     }
                 }
-                let h = Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) };
+                let alt_flag = k.flags.contains(LLKHF_ALTDOWN);
+                // Injected chords (e.g. X-Mouse Button Control) can arrive before GetAsyncKeyState updates.
+                let alt = held(VK_MENU) || held(VK_LMENU) || held(VK_RMENU) || alt_flag;
+                let h = Held { win: held(VK_LWIN) || held(VK_RWIN), alt, shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) };
                 let language = LANGUAGE.load(Relaxed);
                 if language > 0 && may_change_language(vk, down, h, language > 1) {
                     STATE.with_borrow(|(_, post)| post.iter().for_each(|p| p(Key::Language)));
                 }
                 let probe = STATE.with_borrow_mut(|(m, post)| {
                     m.agree(vk, h, k.time);
-                    if on.switching && !m.alt && !h.alt {
+                    if down && v == VK_TAB && alt_flag && !m.alt && !m.win && on.alt_tab {
+                        m.alt = true;
+                    }
+                    if on.switching && !m.alt && !alt && !m.sticky {
                         // Alt was released where we could not see it.
                         SWITCHING.store(false, Relaxed);
                         if let Some(p) = post.as_ref() {
@@ -980,6 +1003,41 @@ mod tests {
         assert_eq!(m.step(LWIN, true, &ALL, 0, false), Verdict::default());
         assert_eq!(m.step(LWIN, false, &ALL, 0, true), Verdict::default());
         assert_eq!(m.step(LWIN, false, &ALL, 0, false).key, Some(Key::Win));
+    }
+    #[test]
+    fn alt_tab_kept_when_alt_flag_is_set() {
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(ALT, true)]);
+        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: false }, 0);
+        assert_eq!(m.step(TAB, true, &ALL, 0, true).key, Some(Key::Switch(false)));
+        let on = On { switching: true, ..ALL };
+        m.agree(VK_RETURN.0, Held { win: false, alt: true, shift: false, ctrl: false }, 0);
+        assert_eq!(m.step(VK_RETURN.0, true, &on, 0, true).key, Some(Key::SwitchKey(VK_RETURN.0)));
+    }
+    #[test]
+    fn sticky_ctrl_alt_tab() {
+        const CTRL: u16 = VK_LCONTROL.0;
+        let mut m = Machine::default();
+        let v = run(&mut m, &ALL, &[(CTRL, true), (ALT, true), (TAB, true)]);
+        assert_eq!(v[2].key, Some(Key::Switch(false)));
+        let on = On { switching: true, ..ALL };
+        let v = run(&mut m, &on, &[(TAB, false), (ALT, false), (CTRL, false)]);
+        assert_eq!(v[1].key, None);
+        assert_eq!(m.step(TAB, true, &on, 0, false).key, Some(Key::Switch(false)));
+        assert!(m.step(TAB, false, &on, 0, false).swallow);
+        assert_eq!(m.step(VK_RETURN.0, true, &on, 0, false).key, Some(Key::SwitchKey(VK_RETURN.0)));
+        assert!(!m.sticky);
+    }
+    #[test]
+    fn escape_cancels_sticky_switching_even_with_ctrl_still_held() {
+        let mut m = Machine::default();
+        run(&mut m, &ALL, &[(VK_LCONTROL.0, true), (ALT, true), (TAB, true)]);
+        let on = On { switching: true, deaf: true, ..ALL };
+        let v = run(&mut m, &on, &[(TAB, false), (ALT, false), (VK_ESCAPE.0, true)]);
+        assert_eq!(v[2].key, Some(Key::SwitchKey(VK_ESCAPE.0)));
+        assert!(m.step(VK_ESCAPE.0, false, &ALL, 0, false).swallow);
+        assert!(!m.step(VK_LCONTROL.0, false, &ALL, 0, false).swallow);
+        assert_eq!(m.step(TAB, true, &ALL, 0, false), Verdict::default());
     }
     #[test]
     fn stray_win_release_does_not_open_start() {

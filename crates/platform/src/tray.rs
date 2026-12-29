@@ -125,27 +125,39 @@ impl Request {
         }
     }
 }
+fn decode_utf16(bytes: &[u8], chars: usize) -> String {
+    let Some(slice) = bytes.get(..chars * 2) else { return String::new() };
+    let mut buf = [0u16; 256];
+    let n = chars.min(buf.len());
+    for (dst, chunk) in buf[..n].iter_mut().zip(slice.as_chunks::<2>().0.iter()) {
+        *dst = u16::from_le_bytes(*chunk);
+    }
+    text(&buf[..n])
+}
+
 fn parse(b: &[u8]) -> Option<Request> {
     let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
-    let s = |at: usize, n: usize| b.get(at..at + n * 2).map(|x| text(&x.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())).unwrap_or_default();
     if u(0)? != 0x3475_3423 {
         return None;
     }
     const N: usize = 8;
+    let flags = u(N + 12)?;
+    let has_tip = flags & NIF_TIP.0 != 0;
+    let has_info = flags & NIF_INFO.0 != 0;
     Some(Request {
         what: u(4)?,
         // Handles travel as 32 bits and are sign-extended.
         hwnd: u(N + 4)? as i32 as isize,
         uid: u(N + 8)?,
-        flags: u(N + 12)?,
+        flags,
         callback: u(N + 16)?,
         hicon: u(N + 20)? as i32 as isize,
-        tip: s(N + 24, 128),
+        tip: if has_tip { decode_utf16(b.get(N + 24..).unwrap_or(&[]), 128) } else { String::new() },
         state: u(N + 280).unwrap_or(0),
         mask: u(N + 284).unwrap_or(0),
-        info: s(N + 288, 256),
+        info: if has_info { decode_utf16(b.get(N + 288..).unwrap_or(&[]), 256) } else { String::new() },
         version: u(N + 800).unwrap_or(0),
-        title: s(N + 804, 64),
+        title: if has_info { decode_utf16(b.get(N + 804..).unwrap_or(&[]), 64) } else { String::new() },
         guid: b.get(N + 936..N + 952).map_or(0, |x| u128::from_le_bytes(x.try_into().unwrap())),
     })
 }
@@ -213,33 +225,44 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0), ..Default::default() });
                 list.len() - 1
             });
-            let before = list[i].clone();
+            let mut changed = at.is_none();
             let o = &mut list[i];
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
-            if r.hwnd != 0 {
+            if r.hwnd != 0 && (o.hwnd != r.hwnd || o.uid != r.uid) {
                 (o.hwnd, o.uid) = (r.hwnd, r.uid);
+                changed = true;
             }
-            if r.flags & NIF_MESSAGE.0 != 0 {
+            if r.flags & NIF_MESSAGE.0 != 0 && o.callback != r.callback {
                 o.callback = r.callback;
+                changed = true;
             }
-            if r.flags & NIF_TIP.0 != 0 {
-                o.tip = r.tip.clone();
+            if r.flags & NIF_TIP.0 != 0 && o.tip != r.tip {
+                o.tip.clone_from(&r.tip);
+                changed = true;
             }
             if r.flags & NIF_ICON.0 != 0 {
                 // No picture is one half of blinking. The icon keeps its place until the other half comes.
                 if let (0, Some(p)) = (r.hicon, &mut o.image) {
-                    std::sync::Arc::make_mut(p).bgra.fill(0);
+                    if p.bgra.iter().any(|&b| b != 0) {
+                        std::sync::Arc::make_mut(p).bgra.fill(0);
+                        changed = true;
+                    }
                 } else if let Some(p) = image(r.hicon) {
                     if o.image.as_deref() != Some(&p) {
                         o.image = Some(p.into());
+                        changed = true;
                     }
                 }
             }
             if r.flags & NIF_STATE.0 != 0 && r.mask & NIS_HIDDEN.0 != 0 {
-                o.hidden = r.state & NIS_HIDDEN.0 != 0;
+                let hidden = r.state & NIS_HIDDEN.0 != 0;
+                if o.hidden != hidden {
+                    o.hidden = hidden;
+                    changed = true;
+                }
             }
-            Some(before != list[i] || at.is_none())
+            Some(changed)
         }
         _ => Some(false),
     }
@@ -706,7 +729,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         let icon = host.icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
                         // Without a window, it is the one that came with the icon.
                         let hwnd = if r.hwnd != 0 { r.hwnd } else { icon.as_ref().map_or(0, |i| i.hwnd) };
-                        events.push((host.post.clone(), Event::Balloon { hwnd, title: r.title.clone(), body: r.info.clone(), icon }));
+                        events.push((host.post.clone(), Event::Balloon { hwnd, title: r.title, body: r.info, icon }));
                     }
                 });
                 for (p, e) in events {
@@ -799,10 +822,22 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
+        unsafe extern "system" fn notify_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let nc = WNDCLASSW { lpfnWndProc: Some(notify_proc), hInstance: hi.into(), lpszClassName: w!("TrayNotifyWnd"), ..Default::default() };
+        RegisterClassW(&nc);
+        let unregister = || {
+            let _ = UnregisterClassW(w!("TrayNotifyWnd"), Some(hi.into()));
+            let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
+        };
         HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
-        let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
+        let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else {
+            unregister();
+            return;
+        };
         // Programs look for the notification area inside.
-        let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
+        let _ = CreateWindowExW(Default::default(), w!("TrayNotifyWnd"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
         // Programs running as administrator are allowed to talk to us, and so are the ones below. If it is us who run as
         // administrator, the one below is Explorer, with what it tells its own taskbar.
         let open = |h| {
@@ -846,7 +881,7 @@ pub fn start(post: Post<Event>) {
         }
         let _ = UnregisterClassW(&class, Some(hi.into()));
         WINDOW.store(0, Relaxed);
-        let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
+        unregister();
     });
 }
 /// Ask the programs without an icon once more, as long as they were not asked too often already.

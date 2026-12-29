@@ -744,6 +744,9 @@ impl Page {
 
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
     fn sprites(&mut self, cx: &Cx) -> Result<()> {
+        if self.out.sprites.is_empty() && self.sprites.is_empty() {
+            return Ok(());
+        }
         let k = cx.scale;
         let kids = self.above.Children()?;
         let edge = cx.st.cfg.bar.edge;
@@ -751,11 +754,12 @@ impl Page {
         let list = std::mem::take(&mut self.out.sprites);
         let first = self.sprites.is_empty();
         let mut old = std::mem::take(&mut self.sprites);
-        for s in &list {
+        self.sprites.reserve(list.len());
+        for s in list {
             let r = px(s.r, k);
-            let was = old.remove(&s.key);
+            let was = old.remove_entry(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None, badge: None });
+            let (key, mut live) = was.unwrap_or_else(|| (s.key.clone(), Live { sprite: s.clone(), pic: None, dot: None, badge: None }));
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -771,7 +775,7 @@ impl Page {
                     d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w || live.sprite.r.h != s.r.h;
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
@@ -811,9 +815,9 @@ impl Page {
                     }
                 }
             }
-            live.wear(cx, s)?;
-            live.sprite = s.clone();
-            self.sprites.insert(s.key.clone(), live);
+            live.wear(cx, &s)?;
+            live.sprite = s;
+            self.sprites.insert(key, live);
         }
         let out = cx.motion.popover();
         for (_, l) in old {
@@ -828,7 +832,6 @@ impl Page {
             fade(&v, None, 0.0, out, Duration::ZERO)?;
             self.gone.push((self.above.clone(), v, Instant::now() + out));
         }
-        self.out.sprites = list;
         // New ones came in on top.
         self.raise_held()
     }

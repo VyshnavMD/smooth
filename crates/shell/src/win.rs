@@ -632,9 +632,16 @@ pub fn release_cursor() {
 }
 /// Take the keyboard.
 pub fn focus(h: isize) {
+    smooth_platform::util::foreground(hwnd(h));
+    ensure_focus(h);
+}
+/// Ensure thread keyboard focus is on `h` even when it is already foreground.
+pub fn ensure_focus(h: isize) {
     unsafe {
-        smooth_platform::util::foreground(hwnd(h));
-        let _ = SetFocus(Some(hwnd(h)));
+        let target = hwnd(h);
+        if GetFocus() != target {
+            let _ = SetFocus(Some(target));
+        }
     }
 }
 #[implement(IFrameworkInputPaneHandler)]
@@ -673,7 +680,7 @@ pub fn keyboard(h: isize, on: bool) -> Result<bool> {
     }
 }
 pub fn held(k: VIRTUAL_KEY) -> bool {
-    unsafe { GetKeyState(k.0 as i32) < 0 }
+    unsafe { GetAsyncKeyState(k.0 as i32) < 0 }
 }
 unsafe fn ime_string(c: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
     unsafe {

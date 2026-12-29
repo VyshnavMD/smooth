@@ -53,7 +53,7 @@ struct Parts {
     events: usize,
 }
 impl Parts {
-    fn height(&self, st: &State, weeks: usize) -> f32 {
+    fn height(&self, st: &State, weeks: usize, with_calendar: bool) -> f32 {
         let mut y = PAD + 50.0 + 12.0;
         if self.media {
             y += 116.0 + 10.0;
@@ -65,30 +65,32 @@ impl Parts {
             // A single list needs no switch above it.
             y += if tabs(st).len() > 1 { 36.0 + 10.0 } else { 0.0 } + list + 10.0;
         }
-        if st.cfg.home.calendar {
+        if with_calendar && st.cfg.home.calendar {
             y += 34.0 + 22.0 + weeks as f32 * 40.0 + 8.0 + self.events as f32 * EVENT + 8.0 + 40.0 + PAD - 4.0;
+        } else {
+            y += PAD - 10.0;
         }
         y
     }
 }
 /// The field for a new event is at the very end. To keep it in reach on a low screen the day shows fewer events and the
 /// list gets shorter. What is above the calendar leaves only for the whole month, and is back when that is closed.
-fn parts(st: &State, ctx: Ctx) -> Parts {
+fn parts(st: &State, ctx: Ctx, with_calendar: bool) -> Parts {
     let (h, room) = (&st.cfg.home, crate::layout::room(st, ctx));
     let mut p = Parts { media: h.media && st.track.is_some(), timer: h.timer, list: tab(st).map(|_| SHORT), events: 1 };
-    if h.calendar && st.month {
+    if with_calendar && h.calendar && st.month {
         // As for the longest month, so that nothing comes and goes from one to the next.
         let leaving: [fn(&mut Parts); 3] = [|p| p.list = None, |p| p.timer = false, |p| p.media = false];
         for leave in leaving {
-            if p.height(st, 6) > room {
+            if p.height(st, 6, true) > room {
                 leave(&mut p);
             }
         }
     }
     let weeks = weeks(st);
-    let more = ((room - p.height(st, weeks)) / EVENT).max(0.0) as usize;
+    let more = if with_calendar && h.calendar { ((room - p.height(st, weeks, true)) / EVENT).max(0.0) as usize } else { 0 };
     p.events = st.agenda(st.day).len().min(EVENTS).min(1 + more).max(1);
-    let most = SHORT + room - p.height(st, weeks);
+    let most = SHORT + room - p.height(st, weeks, with_calendar);
     // A longer list leaves the bar free, and a little air above the panel.
     let roomy = needs(st).min(LIST_MOST).min(most - crate::layout::strip(st) - 16.0);
     p.list = p.list.map(|_| most.min(LIST).max(roomy).max(SHORT));
@@ -101,11 +103,11 @@ fn needs(st: &State) -> f32 {
 }
 /// Whether the whole month leaves no room for the lists.
 pub fn crowded_out(st: &State, ctx: Ctx) -> bool {
-    tab(st).is_some() && parts(st, ctx).list.is_none()
+    tab(st).is_some() && parts(st, ctx, true).list.is_none()
 }
 
-pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
-    (W, parts(st, ctx).height(st, weeks(st)).min(ctx.h - 24.0))
+pub fn size(st: &State, ctx: Ctx, with_calendar: bool) -> (f32, f32) {
+    (W, parts(st, ctx, with_calendar).height(st, weeks(st), with_calendar).min(ctx.h - 24.0))
 }
 
 pub fn player_size(st: &State) -> (f32, f32) {
@@ -129,9 +131,9 @@ fn no_words(ui: &mut Ui, list: Rect) {
     ui.empty(list, g::TEXT, title, tr("They come from lrclib.net"));
 }
 
-pub fn draw(ui: &mut Ui) {
+pub fn draw(ui: &mut Ui, with_calendar: bool) {
     let (st, c) = (ui.st, ui.c);
-    let parts = parts(st, ui.ctx);
+    let parts = parts(st, ui.ctx, with_calendar);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut head = a.cut_top(50.0);
     a.cut_top(12.0);
@@ -208,7 +210,7 @@ pub fn draw(ui: &mut Ui) {
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
-    if st.cfg.home.calendar {
+    if with_calendar && st.cfg.home.calendar {
         calendar(ui, a, parts.events, None);
     }
 }
@@ -261,6 +263,15 @@ fn media(ui: &mut Ui, r: Rect) {
         other => other,
     });
     ui.wash(r, 18.0, tint, 0.07);
+    let app = (!t.app.is_empty()).then(|| player_name(st, &t.app));
+    if let Some(act) = &open {
+        let label = match app.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => format!("{} — {name}", tr("Open")),
+            None => tr("Open").to_string(),
+        };
+        let s = ui.spot(r, &label, 18.0, act.clone());
+        s.detail = t.title.clone();
+    }
     let mut a = r.inset(12.0, 12.0);
     let cover = a.cut_left(92.0);
     match &st.cover {
@@ -269,10 +280,6 @@ fn media(ui: &mut Ui, r: Rect) {
             ui.plate(cover, 13.0, c.track);
             ui.picture(&IconRef::App(t.app.clone()), cover.center(44.0, 44.0));
         }
-    }
-    if let Some(act) = &open {
-        let s = ui.spot(cover, tr("Open"), 13.0, act.clone());
-        s.detail = t.title.clone();
     }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
@@ -305,13 +312,11 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
-    if let Some(act) = open {
-        let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
-        let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
-        let s = ui.spot(hit, tr("Open"), 8.0, act);
-        s.detail = t.title.clone();
-    }
+    let sub = match app.as_deref().filter(|s| !s.is_empty()) {
+        Some(name) => std::borrow::Cow::Owned(format!("{artist} · {name}")),
+        None => std::borrow::Cow::Borrowed(artist),
+    };
+    ui.text(&sub, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
     let mut keys = a.cut_bottom(32.0);
     let now = t.now();
     if t.duration > 0.0 {
@@ -561,7 +566,13 @@ pub fn body(ui: &mut Ui) {
                 }
                 ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
                 ui.headline(&n.title, n.source.as_deref(), rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0);
-                let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+                let body: std::borrow::Cow<str> = if n.body.is_empty() {
+                    std::borrow::Cow::Borrowed(&n.app)
+                } else if n.body.contains('\n') {
+                    std::borrow::Cow::Owned(n.body.replace('\n', " "))
+                } else {
+                    std::borrow::Cow::Borrowed(&n.body)
+                };
                 let mut words = rect(r.x, r.y + 25.0, r.w, 32.0);
                 if let Some(from) = row.group {
                     let b = words.cut_right(60.0);
@@ -731,9 +742,9 @@ mod tests {
         st.tab = Tab::Notes;
         let clear = |out: &Out| out.spots.iter().find(|s| matches!(s.act, Act::NotesClear)).map(|s| s.r);
         let ctx = screen(1080.0);
-        assert!(clear(&easel.draw(&st, ctx, size(&st, ctx), draw)).is_none(), "nothing to clear");
+        assert!(clear(&easel.draw(&st, ctx, size(&st, ctx, true), |ui| draw(ui, true))).is_none(), "nothing to clear");
         st.notes = notes(5);
-        let out = easel.draw(&st, ctx, size(&st, ctx), draw);
+        let out = easel.draw(&st, ctx, size(&st, ctx, true), |ui| draw(ui, true));
         let (list, total) = out.body.unwrap();
         assert!(clear(&out).unwrap().y >= list.bottom());
         assert!(clear(&easel.draw(&st, ctx, (list.w, total), body)).is_none(), "one is enough");
@@ -758,19 +769,19 @@ mod tests {
         let easel = Easel::new();
         let (ctx, mut st) = (screen(1080.0), state());
         st.drafts.insert(Field::Timer, smooth_core::edit::TextBox::new("1h 30"));
-        let out = easel.draw(&st, ctx, size(&st, ctx), draw);
+        let out = easel.draw(&st, ctx, size(&st, ctx, true), |ui| draw(ui, true));
         let buttons: Vec<_> = out.spots.iter().filter(|s| s.label == tr("Set a timer") && s.role != Role::Field).map(|s| &s.act).collect();
         assert!(matches!(buttons[..], [Act::Submit(Field::Timer)]), "{} buttons", buttons.len());
     }
     #[test]
     fn the_list_grows_with_what_waits_in_it() {
         let mut st = state();
-        let list = |st: &State, h: f32| parts(st, screen(h)).list.unwrap();
-        let few = size(&st, screen(1080.0)).1;
+        let list = |st: &State, h: f32| parts(st, screen(h), true).list.unwrap();
+        let few = size(&st, screen(1080.0), true).1;
         assert_eq!(list(&st, 1080.0), LIST);
         st.notes = notes(5);
         let five = 5.0 * row_height(Tab::Notes) + 34.0;
-        assert_eq!((list(&st, 1080.0), size(&st, screen(1080.0)).1), (five, few + five - LIST));
+        assert_eq!((list(&st, 1080.0), size(&st, screen(1080.0), true).1), (five, few + five - LIST));
         st.tab = Tab::Notes;
         assert_eq!(list(&st, 1080.0), five, "the tabs stay where they are, whichever is chosen");
         st.notes = notes(40);
@@ -783,7 +794,7 @@ mod tests {
         let mut st = state();
         st.own = (8..15).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60) }).collect();
         let ctx = screen(1080.0);
-        let (list, total) = easel.draw(&st, ctx, size(&st, ctx), draw).day.unwrap();
+        let (list, total) = easel.draw(&st, ctx, size(&st, ctx, true), |ui| draw(ui, true)).day.unwrap();
         assert_eq!((list.h, total), (4.0 * EVENT, 7.0 * EVENT));
         let rows = easel.draw(&st, ctx, (list.w, total), day).spots;
         assert_eq!(rows.iter().filter(|s| matches!(s.act, Act::EventDelete(_))).count(), 7);
@@ -838,8 +849,8 @@ mod tests {
                 if !month && h < 730.0 {
                     continue;
                 }
-                let (w, tall) = size(&st, ctx);
-                let field = easel.draw(&st, ctx, (w, tall), draw).spots.into_iter().find(|s| matches!(s.act, Act::Field(Field::Agenda))).unwrap().r;
+                let (w, tall) = size(&st, ctx, true);
+                let field = easel.draw(&st, ctx, (w, tall), |ui| draw(ui, true)).spots.into_iter().find(|s| matches!(s.act, Act::Field(Field::Agenda))).unwrap().r;
                 let room = crate::layout::room(&st, ctx);
                 // Beside a floating bar the lowest screen cuts a little of its edge.
                 assert!(field.h >= 36.0 && field.bottom() <= tall && field.bottom() - 8.0 <= room, "{field:?} in {tall} of {room} on {h}, month: {month}");

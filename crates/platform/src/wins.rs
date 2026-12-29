@@ -218,9 +218,13 @@ impl Lister {
                 Some((Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: minimized(id(h)), monitor }, aside))
             })
             .collect();
-        let live: std::collections::HashSet<isize> = out.iter().map(|w| w.0.hwnd).collect();
         // Without a process it was out of sight, so ask again.
-        owners.retain(|h, o| live.contains(h) && o.pid != 0);
+        if out.len() <= 64 {
+            owners.retain(|h, o| o.pid != 0 && out.iter().any(|w| w.0.hwnd == *h));
+        } else {
+            let live: std::collections::HashSet<isize> = out.iter().map(|w| w.0.hwnd).collect();
+            owners.retain(|h, o| live.contains(h) && o.pid != 0);
+        }
         out
     }
 }

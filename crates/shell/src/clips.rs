@@ -183,12 +183,11 @@ impl App {
     }
     /// Large pictures come in one by one while somebody goes through the list.
     pub fn thin_out(&mut self) {
-        let shot = self.st.shot.and_then(|s| Some(format!("{BIG}{}", self.st.stash.get(s.id)?.face()?)));
+        let shot = self.st.shot.and_then(|s| self.st.stash.get(s.id)?.face());
         let open = matches!(self.panel(), Some(What::Clips | What::Shot));
         let mut icons = self.st.icons.borrow_mut();
-        let n = icons.keys().filter(|k| k.starts_with(BIG)).count();
-        if !open && n > 0 || n > LARGE {
-            icons.retain(|k, _| !k.starts_with(BIG) || shot.as_ref() == Some(k));
+        if !open || icons.keys().filter(|k| k.starts_with(BIG)).nth(LARGE).is_some() {
+            icons.retain(|k, _| k.strip_prefix(BIG).is_none_or(|p| Some(p) == shot));
         }
     }
 
@@ -405,6 +404,7 @@ impl App {
         let away = !self.motion.flight().is_zero();
         let until = now + Duration::from_secs(self.st.cfg.alerts.seconds as u64) + self.motion.flight();
         self.st.shot = Some(Shot { id, until, away });
+        self.thin_out();
         self.flight = away.then(|| Flight { picture: b, at: self.pointer(), width: 230.0, fresh: true });
         self.dirty |= topic::PILL | topic::NOTES;
     }

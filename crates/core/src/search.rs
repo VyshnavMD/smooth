@@ -60,16 +60,6 @@ fn both(c: char) -> Option<[char; 2]> {
 fn accent(c: &char) -> bool {
     matches!(c, '\u{300}'..='\u{36f}' | '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200c}')
 }
-fn letters(text: &str) -> Vec<char> {
-    let mut out = Vec::with_capacity(text.len());
-    for c in text.chars().filter(|c| !accent(c)) {
-        match both(c) {
-            Some(two) => out.extend(two),
-            None => out.push(c),
-        }
-    }
-    out
-}
 /// A text the way it is compared: small letters without accents.
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -99,27 +89,64 @@ pub fn other_layout(query: &str) -> Option<String> {
 
 /// Higher is better; `None` when `query` does not match. Every query word must match somewhere, each may have one slip.
 pub fn score(query: &str, name: &str) -> Option<i32> {
-    rank(query, name, true)
+    Matcher::new(query).score(name)
 }
 /// The same without slips: for what must not happen by mistake, and for long texts, where something always looks alike.
 pub fn score_exact(query: &str, name: &str) -> Option<i32> {
-    rank(query, name, false)
+    Matcher::new(query).score_exact(name)
 }
-fn rank(query: &str, name: &str, slips: bool) -> Option<i32> {
-    let name = letters(name);
-    let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
-    let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
-    let mut total = 0;
-    let mut any = false;
-    for word in query.split_whitespace() {
-        let q: Vec<char> = plain(word).chars().collect();
-        if q.is_empty() {
-            continue;
-        }
-        any = true;
-        total += word_score(&q, &low, &start).or_else(|| (slips && slipped(&q, &low, &start)).then_some(80))?;
+
+/// Fold the query once per keystroke and reuse candidate buffers across rankings.
+pub struct Matcher {
+    words: Vec<Vec<char>>,
+    original: Vec<char>,
+    folded: Vec<char>,
+}
+impl Matcher {
+    pub fn new(query: &str) -> Self {
+        let words = query
+            .split_whitespace()
+            .filter_map(|w| {
+                let mut q = Vec::with_capacity(w.len());
+                for c in w.chars().filter(|c| !accent(c)) {
+                    match both(c) {
+                        _ if c.is_ascii() => q.push(c.to_ascii_lowercase()),
+                        Some(two) => q.extend(two.map(fold)),
+                        None => q.push(fold(c)),
+                    }
+                }
+                (!q.is_empty()).then_some(q)
+            })
+            .collect();
+        Self { words, original: vec![], folded: vec![] }
     }
-    any.then_some(total - (low.len() as i32) / 4)
+    pub fn score(&mut self, name: &str) -> Option<i32> {
+        self.rank(name, true)
+    }
+    pub fn score_exact(&mut self, name: &str) -> Option<i32> {
+        self.rank(name, false)
+    }
+    fn rank(&mut self, candidate: &str, slips: bool) -> Option<i32> {
+        let Self { words, original: name, folded: low } = self;
+        if words.is_empty() {
+            return None;
+        }
+        name.clear();
+        for c in candidate.chars().filter(|c| !accent(c)) {
+            match both(c) {
+                Some(two) => name.extend(two),
+                None => name.push(c),
+            }
+        }
+        low.clear();
+        low.extend(name.iter().copied().map(fold));
+        let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
+        let mut total = 0;
+        for word in words {
+            total += word_score(word, low, &start).or_else(|| (slips && slipped(word, low, &start)).then_some(80))?;
+        }
+        Some(total - (low.len() as i32) / 4)
+    }
 }
 
 /// Whether each word of `query` is somewhere in one of the texts.
@@ -152,8 +179,8 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         return best;
     }
     // Initials: "vsc" finds Visual Studio Code.
-    let initials: Vec<char> = (0..low.len()).filter(|&i| low[i].is_alphanumeric() && start(i)).map(|i| low[i]).collect();
-    if n >= 2 && initials.starts_with(q) {
+    let initials = (0..low.len()).filter(|&i| low[i].is_alphanumeric() && start(i)).map(|i| low[i]);
+    if n >= 2 && initials.take(n).eq(q.iter().copied()) {
         return Some(500 + n as i32 * 4);
     }
     // Letters in order, starting at a word, without big holes.
@@ -239,7 +266,18 @@ fn wikipedia(code: &str, what: &str) -> String {
 }
 
 pub fn encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
 }
 
 /// `example.com/x`, `localhost:3000` or `192.168.1.1` typed into search is an address, `file.txt` is not.

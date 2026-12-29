@@ -244,11 +244,11 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
                 [a, ..] if a.by != Maker::T3 => (a.by.name().into(), Act::Agent(a.id.clone())),
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
             },
-            Pill::Hint => (st.hint.as_ref().map(|h| format!("{} {}", h.what, h.how).trim().into())?, Act::Toggle(What::Home)),
+            Pill::Hint => (st.hint.as_ref().map(|h| format!("{} {}", h.what, h.how).trim().into())?, Act::Toggle(What::Pill)),
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (pair(tr("Copy"), &st.code.as_ref()?.digits), Act::CopyCode),
-            Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(if st.cfg.pill.player { What::Player } else { What::Home })),
-            _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
+            Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(if st.cfg.pill.player { What::Player } else { What::Pill })),
+            _ => (tr("Home").to_string(), Act::Toggle(What::Pill)),
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
@@ -646,6 +646,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     s.tip = tip;
                 }
             };
+            if !st.cfg.bar.tray_arrow {
+                let hidden_tray = st.tray.iter().filter(|t| t.available() && !st.cfg.bar.tray_pins.contains(&t.pin_key) && !st.cfg.bar.tray_hidden.contains(&t.pin_key)).count();
+                if hidden_tray > 0 {
+                    let way = match st.cfg.bar.edge {
+                        Edge::Top => g::DOWN,
+                        Edge::Left => g::RIGHT,
+                        Edge::Right => g::LEFT,
+                        Edge::Bottom => g::UP,
+                    };
+                    chunk(f, tr("In the background"), format!("{hidden_tray}"), Some(tr("In the background").into()), Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
+                        f.add(12.0, |ui, r| ui.p.icon(way, r, 11.0, c.dim));
+                    });
+                }
+            }
             if let Some(w) = st.weather.as_ref().filter(|_| st.cfg.status.shows(Symbol::Weather)) {
                 chunk(f, tr("Weather"), degrees(st, w.temp), None, Act::Toggle(What::Weather), &mut |f| {
                     f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);

@@ -59,8 +59,6 @@ pub fn watch(pid: u32) {
     // It may have ended before we could look. Then nobody knows how, but the taskbar is still to be put back.
     let end = unsafe {
         OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(|p| {
-            // Holds almost nothing in memory while it waits.
-            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             let since = Instant::now();
             WaitForSingleObject(p, INFINITE);
             let mut code = 0;

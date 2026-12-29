@@ -182,6 +182,9 @@ fn tell(class: &GUID, aumid: &str, words: &str) -> Result<()> {
 fn still_gone(gone: &mut HashSet<u32>, present: &[u32]) {
     // Once Windows forgets one, so do we, so a later notification may reuse its id.
     gone.retain(|id| present.contains(id));
+    if gone.is_empty() && gone.capacity() > 0 {
+        gone.shrink_to_fit();
+    }
 }
 
 pub fn start(post: Post<Event>) -> Sender<Cmd> {

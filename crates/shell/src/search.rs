@@ -162,13 +162,21 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let other = search::other_layout(q);
+    let mut matcher = search::Matcher::new(q);
+    let mut other_matcher = other.as_deref().map(search::Matcher::new);
     // Typed in the other layout by mistake. What was typed right comes first.
-    let mistaken = |name: &str| other.as_deref().filter(|o| o.is_ascii() || !name.is_ascii()).and_then(|o| search::score_exact(o, name)).map(|s| s - 90);
-    let score = |name: &str| search::score(q, name).max(mistaken(name));
+    let score_both = |m: &mut search::Matcher, om: &mut Option<search::Matcher>, name: &str, exact: bool| {
+        let primary = if exact { m.score_exact(name) } else { m.score(name) };
+        let mistaken = match (other.as_deref(), om.as_mut()) {
+            (Some(o), Some(om)) if o.is_ascii() || !name.is_ascii() => om.score_exact(name).map(|s| s - 90),
+            _ => None,
+        };
+        primary.max(mistaken)
+    };
     let habits = st.habits.lifts(q);
     let habit = |what: &str| habits.get(what).copied().unwrap_or(0);
     for a in &st.apps {
-        if let Some(s) = score(&a.name).max(search::program_score(q, &a.target)) {
+        if let Some(s) = score_both(&mut matcher, &mut other_matcher, &a.name, false).max(search::program_score(q, &a.target)) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, a, s + known + habit(&a.id)));
@@ -199,23 +207,44 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             continue;
         }
         // Nobody wants the computer to restart because of a slip in "reset".
-        let found = |name: &str| if matches!(act, Act::Session(_)) { search::score_exact(q, name) } else { score(name) };
-        if let Some(s) = found(tr(name)).max(found(name)) {
+        let exact = matches!(act, Act::Session(_));
+        let found = if exact {
+            matcher.score_exact(tr(name)).max(matcher.score_exact(name))
+        } else {
+            score_both(&mut matcher, &mut other_matcher, tr(name), false).max(score_both(&mut matcher, &mut other_matcher, name, false))
+        };
+        if let Some(s) = found {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
     // "Windows recovery" is the page "Recovery", while "Windows Update" has it in its name.
     let bare = q.get(..8).filter(|w| w.eq_ignore_ascii_case("windows ")).map(|w| q[w.len()..].trim_start());
+    let mut bare_matcher = bare.map(search::Matcher::new);
+    let q_words = q.split_whitespace().count() as i32;
+    let bare_words = bare.map_or(0, |b| b.split_whitespace().count() as i32);
     for (name, also, url, glyph) in PAGES {
         let tool = !url.contains(':');
-        let found = |q: &str| {
+        let match_page = |m: &mut search::Matcher, q_str: &str, words_n: i32| {
             // Exactly, and more than letters here and there: there are many of them.
-            let enough = 230 * q.split_whitespace().count() as i32;
-            let called = [*also, tr(also)].into_iter().flat_map(|w| w.split(", ")).filter_map(|w| search::score_exact(q, w)).max().filter(|s| *s > enough);
-            let file = tool.then(|| search::program_score(q, url)).flatten();
-            search::score(q, tr(name)).max(search::score(q, name)).max(called.map(|s| s - 25)).max(file)
+            let enough = 230 * words_n;
+            let called = [*also, tr(also)].into_iter().flat_map(|w| w.split(", ")).filter_map(|w| m.score_exact(w)).max().filter(|s| *s > enough);
+            let file = tool.then(|| search::program_score(q_str, url)).flatten();
+            m.score(tr(name)).max(m.score(name)).max(called.map(|s| s - 25)).max(file)
         };
-        let Some(s) = found(q).max(bare.and_then(found)).max(mistaken(tr(name))).max(mistaken(name)) else { continue };
+        let p_main = match_page(&mut matcher, q, q_words);
+        let p_bare = match (bare, bare_matcher.as_mut()) {
+            (Some(b), Some(bm)) => match_page(bm, b, bare_words),
+            _ => None,
+        };
+        let mistaken_page = match (other.as_deref(), other_matcher.as_mut()) {
+            (Some(o), Some(om)) => {
+                let m1 = (o.is_ascii() || !tr(name).is_ascii()).then(|| om.score_exact(tr(name)).map(|s| s - 90)).flatten();
+                let m2 = (o.is_ascii() || !name.is_ascii()).then(|| om.score_exact(name).map(|s| s - 90)).flatten();
+                m1.max(m2)
+            }
+            _ => None,
+        };
+        let Some(s) = p_main.max(p_bare).max(mistaken_page) else { continue };
         // Windows has some of its tools among its apps.
         if tool && st.apps.iter().any(|a| a.target.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(url))) {
             continue;
@@ -223,9 +252,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let (sub, kind, to) = if tool { (*url, tr("App"), smooth_platform::util::system(url)) } else { (tr("Windows settings"), tr("Settings"), url.to_string()) };
         v.push(hit(tr(name), sub, IconRef::Glyph(*glyph), kind, Act::Url(to), s - 45 + habit(url)));
     }
-    for w in &st.wins {
-        if q.chars().count() >= 3 {
-            if let Some(s) = search::score_exact(q, &w.title).max(mistaken(&w.title)).filter(|s| *s > 100) {
+    if q.chars().count() >= 3 {
+        for w in &st.wins {
+            if let Some(s) = score_both(&mut matcher, &mut other_matcher, &w.title, true).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
                 v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
             }

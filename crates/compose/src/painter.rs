@@ -66,8 +66,8 @@ pub struct Shared {
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
 
-/// The size of a line of text, by its text, size, weight and digits.
-type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
+/// Group measurements by size, weight, and digits so a hit needs only a borrowed string.
+type Widths = HashMap<(u32, u16, char), HashMap<String, (f32, f32)>>;
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -195,19 +195,21 @@ impl Shared {
         self.measured(text, size, weight, wrap, self.zero.get())
     }
     fn measured(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, zero: char) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight, zero);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
-            return *m;
+        let key = ((size * 100.0) as u32, weight, zero);
+        if wrap.is_none() {
+            if let Some(m) = self.widths.borrow().get(&key).and_then(|group| group.get(text)) {
+                return *m;
+            }
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let Ok(()) = self.layout(&shown(text, zero, false), size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
         if wrap.is_none() {
             let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
+            if w.values().map(HashMap::len).sum::<usize>() >= 2000 {
                 w.clear();
             }
-            w.insert(key, out);
+            w.entry(key).or_default().insert(text.to_owned(), out);
         }
         out
     }

@@ -606,6 +606,7 @@ impl App {
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
+        a.later(Tick::Trim, 8000);
         Ok(a)
     }
 
@@ -810,7 +811,7 @@ impl App {
         let mixing = match self.panel() {
             Some(What::Quick(Quick::Sound)) => true,
             Some(What::Quick(Quick::Main)) => self.st.mixer,
-            Some(What::Home) => self.st.cfg.home.media && self.st.track.is_some(),
+            Some(What::Home | What::Pill) => self.st.cfg.home.media && self.st.track.is_some(),
             Some(What::Player) => true,
             _ => false,
         };
@@ -1148,7 +1149,24 @@ impl App {
             Tick::Drives => self.look_for_drives(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
+                    if !self.st.wallpapers.is_empty() {
+                        self.st.wallpapers.clear();
+                        self.st.wallpapers.shrink_to_fit();
+                    }
+                    if !self.st.results.is_empty() {
+                        self.st.results.clear();
+                        self.st.results.shrink_to_fit();
+                    }
+                    if !self.st.towns.is_empty() {
+                        self.st.towns.clear();
+                        self.st.towns.shrink_to_fit();
+                    }
+                    if !self.st.top.is_empty() {
+                        self.st.top.clear();
+                        self.st.top.shrink_to_fit();
+                    }
                     self.thin_out();
+                    self.trim_icons();
                     self.gfx.trim();
                     util::give_back();
                 }
@@ -1824,7 +1842,9 @@ impl App {
             }
             Msg::Recent(v) => {
                 st.recent = v;
-                self.dirty |= topic::SEARCH;
+                if self.panel() == Some(&What::Start) {
+                    self.dirty |= topic::SEARCH;
+                }
             }
             Msg::Documents(turn, files) => {
                 if jobs::DOCUMENTS.counts(turn) && self.shown.menu.is_some() && !files.is_empty() {
@@ -1929,8 +1949,10 @@ impl App {
             }
             Msg::DesktopChanged => self.wallpaper(),
             Msg::Wallpapers(v) => {
-                st.wallpapers = v;
-                self.dirty |= topic::WALL;
+                if matches!(self.shown.panel.as_ref().map(|p| &p.what), Some(What::Widget(Island::Wallpaper) | What::Settings(_))) {
+                    st.wallpapers = v;
+                    self.dirty |= topic::WALL;
+                }
             }
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
@@ -2177,7 +2199,7 @@ impl App {
     }
     /// Whether a panel with the music card is open.
     pub fn music_card(&self) -> bool {
-        matches!(self.panel(), Some(What::Home | What::Player))
+        matches!(self.panel(), Some(What::Home | What::Pill | What::Player))
     }
     fn sings(&self) -> bool {
         let read = self.music_card() && self.st.tab == Tab::Lyrics;
@@ -2367,8 +2389,8 @@ impl App {
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let shared = shared(&st.apps);
-        let pins = st.pins().to_vec();
-        let mut owner = HashMap::new();
+        let pins: &[String] = st.cfg.bar.pins.as_deref().unwrap_or(&st.taskbar_pins);
+        let mut owner = HashMap::with_capacity(all.len());
         for (w, _) in &all {
             let was = st.owner.get(&w.hwnd).map_or("", |o| o);
             let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
@@ -2387,7 +2409,7 @@ impl App {
                     None if !w.exe.is_empty() => &w.exe,
                     None => &w.aumid,
                 };
-                smooth_core::tasks::pinned_as(app, &pins, &st.shortcuts).to_string()
+                smooth_core::tasks::pinned_as(app, pins, &st.shortcuts).to_string()
             });
             owner.insert(w.hwnd, id);
         }
@@ -2406,10 +2428,11 @@ impl App {
         if st.cfg.bar.pins.is_none() && self.pins_were != pins {
             // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
             // of one's own is in the settings.
-            smooth_core::tasks::pins_first(&mut st.order, &pins);
-            self.pins_were.clone_from(&pins);
+            smooth_core::tasks::pins_first(&mut st.order, pins);
+            self.pins_were.clear();
+            self.pins_were.extend_from_slice(pins);
         }
-        let mut tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
+        let mut tasks = smooth_core::tasks::arrange(&mut st.order, pins, &pairs, &st.cfg.bar.hidden_apps);
         if st.cfg.bar.recent > 0 {
             for t in smooth_core::tasks::opened(&tasks, &st.tasks) {
                 st.closed.retain(|c| *c != t.id);
@@ -2496,10 +2519,13 @@ impl App {
             }
         }
         let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
-            self.xbox || known && large() || wins::game_running()
+            self.xbox
+                || wins::game_running()
+                || (large() && {
+                    let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
+                    exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
+                })
         };
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
         let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
@@ -2724,6 +2750,13 @@ impl App {
         // Choosing the page that is there already ends a search for a setting.
         if fresh || was || matches!(what, What::Settings(_)) {
             self.prepare(&what);
+        } else if self.st.field.is_none() {
+            let home = match &what {
+                What::Start => Some(Field::Search),
+                What::Clips => Some(Field::Clips),
+                _ => None,
+            };
+            self.set_field(home);
         }
         self.dirty |= topic::VIEW;
         // A game can keep recentering the pointer until it loses foreground focus.
@@ -2736,9 +2769,12 @@ impl App {
                         self.before = front;
                     }
                     win::focus(h);
-                } else if self.before == 0 {
-                    // The click that opened it brought us forward already.
-                    self.before = self.st.active;
+                } else {
+                    if self.before == 0 {
+                        // The click that opened it brought us forward already.
+                        self.before = self.st.active;
+                    }
+                    win::ensure_focus(h);
                 }
                 if switcher && wins::foreground() == h {
                     win::release_cursor();
@@ -2771,7 +2807,7 @@ impl App {
     fn prepare(&mut self, w: &What) {
         self.watch(Some(w));
         self.st.mixer = false;
-        if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home) {
+        if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home | What::Pill) {
             jobs::reads(&self.link);
         }
         if matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
@@ -2792,7 +2828,7 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
-            What::Home | What::Calendar => {
+            What::Home | What::Pill | What::Calendar => {
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {
                     self.st.tab = Tab::Stash;
@@ -2979,6 +3015,29 @@ impl App {
 
     // Things that happen to the user.
 
+    /// Drop cold decoded icons and screenshots when no panel is open.
+    fn trim_icons(&mut self) {
+        let pins = self.st.pins();
+        let mut keep = std::collections::HashSet::with_capacity(self.st.tasks.len() + pins.len() + 1);
+        for t in &self.st.tasks {
+            let key = self.st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
+            keep.insert(key.as_str());
+        }
+        for p in pins {
+            let key = self.st.cfg.bar.icons.get(p).unwrap_or(p);
+            keep.insert(key.as_str());
+        }
+        if let Some(pic) = self.st.user_picture.as_deref() {
+            keep.insert(pic);
+        }
+        let shot = self.st.shot.and_then(|s| self.st.stash.get(s.id)?.face());
+        let mut icons = self.st.icons.borrow_mut();
+        let before = icons.len();
+        icons.retain(|k, _| k.starts_with("tray:") || k.starts_with(FACE) || k.strip_prefix(crate::icons::BIG).is_some_and(|p| Some(p) == shot) || keep.contains(k.as_str()));
+        if icons.len() < before {
+            icons.shrink_to_fit();
+        }
+    }
     fn notes(&mut self, e: notify::Event) {
         if self.to.notes.is_none() {
             // Read before they were switched off.
@@ -2999,9 +3058,11 @@ impl App {
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
                 self.st.icons.borrow_mut().retain(|k, _| k.strip_prefix(FACE).is_none_or(|p| notes.iter().any(|n| n.face.as_ref().is_some_and(|f| f.path == p))));
-                let fresh: Vec<_> = self.st.notes.iter().filter(|n| new.contains(&n.id) && !self.st.mutes(n)).cloned().collect();
-                for n in fresh.into_iter().rev() {
-                    self.toast(n);
+                if !new.is_empty() {
+                    let fresh: Vec<_> = self.st.notes.iter().filter(|n| new.contains(&n.id) && !self.st.mutes(n)).cloned().collect();
+                    for n in fresh.into_iter().rev() {
+                        self.toast(n);
+                    }
                 }
             }
         }
@@ -3032,6 +3093,7 @@ impl App {
             // Windows was faster, but only the program itself says who wants to know about a click.
             self.st.toast.as_mut().unwrap().note.tray = n.tray.clone();
         }
+        let code = if self.st.cfg.alerts.codes && !again { smooth_core::codes::find(&text) } else { None };
         self.said = (text, Instant::now());
         if again || self.told_by_shot(&n.aumid) {
             return;
@@ -3041,18 +3103,16 @@ impl App {
             return;
         }
         let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
-        if self.st.cfg.alerts.codes {
-            if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
-                let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
-                self.keep(StashKind::Code { code: d.clone(), from: from.clone() });
-                if self.shared() {
-                    return;
-                }
-                self.st.code = Some(Code { digits: d, from, copied: false, until: Instant::now() + CODE });
-                self.st.told_on = self.teller();
-                self.dirty |= topic::PILL;
+        if let Some(d) = code {
+            let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
+            self.keep(StashKind::Code { code: d.clone(), from: from.clone() });
+            if self.shared() {
                 return;
             }
+            self.st.code = Some(Code { digits: d, from, copied: false, until: Instant::now() + CODE });
+            self.st.told_on = self.teller();
+            self.dirty |= topic::PILL;
+            return;
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });

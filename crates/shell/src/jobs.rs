@@ -247,12 +247,34 @@ pub fn bring(link: &Link, pictures: Vec<Vec<u8>>, text: Option<String>) {
 }
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
+
+fn picture_id(p: &Pixels) -> u64 {
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (pairs, last) = p.bgra.as_chunks::<8>();
+    let sum = pairs.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| mix(h, u64::from_le_bytes(*c)));
+    // Each pixel has four bytes. Keep existing names for even pixel counts.
+    match last.try_into() {
+        Ok(pixel) => mix(sum, u32::from_le_bytes(pixel) as u64),
+        Err(_) => sum,
+    }
+}
+
+#[test]
+fn clipboard_pictures_include_the_last_odd_pixel() {
+    for w in [1, 2, 3] {
+        let mut p = Pixels { w, h: 1, bgra: vec![255; w as usize * 4] };
+        let original = picture_id(&p);
+        p.bgra[(w as usize - 1) * 4] = 0;
+        assert_ne!(original, picture_id(&p));
+    }
+}
+
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
 fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let sum = picture_id(p);
     let own = dir.join(format!("{sum:016x}"));
     // Versions before 0.4 had no folders.
     let old = own.with_extension("png");
